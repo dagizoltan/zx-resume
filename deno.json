@@ -1,0 +1,14 @@
+{
+  "tasks": {
+    "start": "deno run --allow-net --allow-read --allow-env --allow-run --allow-write --watch examples/app.ts",
+    "test": "deno test --allow-read"
+  },
+  "imports": {
+    "hono": "https://deno.land/x/hono@v3.12.0/mod.ts",
+    "htm": "https://esm.sh/htm@3.1.1",
+    "std/": "https://deno.land/std@0.210.0/"
+  },
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "dom.asynciterable", "deno.ns"]
+  }
+}
