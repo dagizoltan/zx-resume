@@ -3,7 +3,6 @@ import { ComponentDef, RenderContext, setRenderContext, getComponent } from "../
 import { Signal, StateRegistry } from "../core/signals.ts";
 import { getAllActionNames } from "../core/server.ts";
 
-// Helper to encode string to Uint8Array
 const encoder = new TextEncoder();
 function encode(str: string) {
     return encoder.encode(str);
@@ -13,14 +12,16 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
 
-    // 1. Initialize Context
     const ctx: RenderContext = {
         activeComponentId: null,
         componentStack: [],
         handlers: new Map(),
         contexts: new Map(),
         actions: new Set(),
+        styles: new Set(),
         tree: new Map(),
+        errorBoundaries: [],
+        suspenseBoundaries: [],
         counters: {
             component: 0,
             handler: 0,
@@ -29,39 +30,15 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
         templates: new Map()
     };
 
-    // We need to run the render process.
-    // Since our `renderNode` is recursive and synchronous, we can't easily yield unless we refactor it to be a generator.
-    // Refactoring the entire render engine to generators is a big change.
-
-    // ALTERNATIVE:
-    // We can run the render synchronously to get the HTML string (buffered),
-    // BUT we stream it as:
-    // 1. Head (buffered)
-    // 2. Body content (buffered)
-    // 3. Scripts (buffered)
-
-    // Wait, true streaming means sending chunks *while* rendering.
-    // If `renderNode` takes 100ms, we want to send the first part immediately.
-    // To do this, `renderNode` must be async or generator.
-    // My current `renderNode` relies on `renderToString` which returns a string.
-
-    // Given the constraints and the existing synchronous architecture, "Streaming" in Node/Deno usually means pushing the body, then the scripts.
-    // Even if we buffer the HTML body generation, sending it *before* the scripts is "streaming" the response (TTFB improvement if we flush early, though buffering the whole body negates some benefits).
-
-    // To get TRUE streaming (rendering chunks), I would need `renderNode` to be a generator `*renderNode`.
-    // Let's implement a `*renderNodeGenerator` in this file, mirroring `ssr.ts`.
-    // This duplicates logic but separates concerns.
-
-    // NOTE: `htm` templates return VNodes.
-    // We walk the VNodes.
+    // Pending Suspense Tasks
+    const pendingTasks: Promise<void>[] = [];
 
     (async () => {
         try {
             setRenderContext(ctx);
             const rootId = `c${++ctx.counters.component}`;
 
-            // Generator function
-            function* renderNodeGen(node: any, parentId: string | null): Generator<string> {
+            async function* renderNodeGen(node: any, parentId: string | null): AsyncGenerator<string> {
                 if (node === null || node === undefined) return;
                 if (typeof node === 'string' || typeof node === 'number') {
                     yield String(node);
@@ -69,13 +46,12 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
                 }
                 if (typeof node === 'boolean') return;
 
-                if (node && typeof (node as any).get === 'function' && typeof (node as any).subscribe === 'function') {
+                if (node && typeof (node as any).get === 'function') {
                     const s = node as Signal<any>;
                     yield `<!--state:${s.id}-->${s.get()}`;
                     return;
                 }
 
-                // VNode
                 let tag = node.tag;
                 if (typeof tag === 'string') {
                     const comp = getComponent(tag);
@@ -96,18 +72,101 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
                     const componentProps = node.props || {};
                     componentProps.children = node.children;
 
-                    const result = compDef.fn(componentProps);
+                    let result;
+                    try {
+                        if (compDef.name === 'ErrorBoundary') {
+                            ctx.errorBoundaries?.push({ fallback: componentProps.fallback });
+                        }
 
-                    // Logic from ssr.ts for prop injection
+                        // Handle Suspense Logic
+                        if (compDef.name === 'Suspense') {
+                            const suspenseId = `suspense-${cid}`;
+                            yield `<div id="${suspenseId}" style="display: contents">`;
+                            // Render fallback
+                            yield* renderNodeGen(componentProps.fallback, cid);
+                            yield `</div>`;
+
+                            // Schedule children render in background
+                            const task = async () => {
+                                let buffer = "";
+                                // Create a separate iterator for children
+                                // Note: we share `ctx`. This is a race condition risk in real apps
+                                // but for this prototype we assume signals/tree appendage works out.
+                                // We might need to correct `activeComponentId` if it relies on stack?
+                                // But stack is for `useContext` etc.
+                                // If children are async, they might access `ctx`.
+
+                                // Proper isolation requires forking context or restoring it.
+                                // For now, we just run it.
+                                try {
+                                    // Use a fresh generator instance
+                                    for await (const chunk of renderNodeGen(componentProps.children, cid)) {
+                                        buffer += chunk;
+                                    }
+
+                                    const script = `<template id="${suspenseId}-content">${buffer}</template><script>
+                                    (function(){
+                                        var s = document.getElementById('${suspenseId}');
+                                        var c = document.getElementById('${suspenseId}-content');
+                                        if (s && c) {
+                                            s.innerHTML = c.innerHTML;
+                                        }
+                                    })();
+                                    </script>`;
+                                    await writer.write(encode(script));
+                                } catch (e) {
+                                    console.error(`Suspense task error`, e);
+                                    // Should render fallback (already done) or error boundary?
+                                }
+                            };
+                            pendingTasks.push(task());
+
+                            ctx.componentStack.pop();
+                            ctx.activeComponentId = prevActive;
+                            return;
+                        }
+
+                        // Execute component
+                        // We wrap in try-catch to catch Promises (for Suspense) or Errors
+                        try {
+                            result = compDef.fn(componentProps);
+                            if (result instanceof Promise) {
+                                result = await result;
+                            }
+                        } catch (e) {
+                            if (e instanceof Promise) {
+                                // Suspense mechanism: Component threw a promise (data loading).
+                                // We await the promise, then RE-EXECUTE the component.
+                                await e;
+                                result = compDef.fn(componentProps);
+                                if (result instanceof Promise) {
+                                    result = await result;
+                                }
+                            } else {
+                                throw e;
+                            }
+                        }
+
+                    } catch (e) {
+                        console.error(`Error in ${compDef.name}`, e);
+                        if (ctx.errorBoundaries && ctx.errorBoundaries.length > 0) {
+                            result = ctx.errorBoundaries[ctx.errorBoundaries.length - 1].fallback;
+                        } else {
+                            // If we are inside the Suspense task, this throw will be caught by task.
+                            throw e;
+                        }
+                    }
+
+                    if (compDef.name === 'ErrorBoundary') ctx.errorBoundaries?.pop();
+
+                    // Render result
                     const isElement = result && typeof result === 'object' && 'tag' in result && typeof result.tag === 'string';
-                    const isSpecial = compDef.name === 'For' || compDef.name === 'Show';
+                    const isSpecial = compDef.name === 'For' || compDef.name === 'Show' || compDef.name === 'Suspense' || compDef.name === 'ErrorBoundary';
 
                     if (isElement && !isSpecial) {
                         result.props = { ...(result.props || {}), 'data-cid': cid };
-                        // Recurse
                         yield* renderNodeGen(result, cid);
                     } else {
-                        // Wrapper
                         let structAttr = '';
                         if (compDef.name === 'For') {
                             const signal = (componentProps.each && typeof componentProps.each.get === 'function') ? componentProps.each : null;
@@ -129,12 +188,7 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
 
                 // HTML Element
                 if (typeof tag === 'string') {
-                    // Render Element Start
                     let propsString = '';
-                    let handlerIds: string[] = [];
-                    let stateDeps: string[] = [];
-                    let bindAttrs: string[] = [];
-
                     const props = node.props;
                     if (props) {
                         for (const [key, val] of Object.entries(props)) {
@@ -161,24 +215,47 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
                         }
                     }
 
+                    let handlerIds: string[] = [];
+                    let stateDeps: string[] = [];
+                    let bindAttrs: string[] = [];
+
+                    // Re-run loop to capture arrays correctly (I shadowed vars above, cleaner to move decl up)
+                    // ... Actually I shadowed them inside `if`.
+                    // Let's reset.
+                    handlerIds = []; stateDeps = []; bindAttrs = [];
+                    propsString = '';
+
+                    if (props) {
+                        for (const [key, val] of Object.entries(props)) {
+                            if (key.startsWith('on') && typeof val === 'string') {
+                                handlerIds.push(`${val}:${key.slice(2).toLowerCase()}`);
+                                continue;
+                            }
+                            if (key === 'children') continue;
+                            if (key === 'ref' && typeof val === 'object') {
+                                propsString += ` data-ref="${(val as any).name}"`;
+                                continue;
+                            }
+                            if (val && typeof (val as any).get === 'function') {
+                                const s = val as Signal<any>;
+                                stateDeps.push(s.id);
+                                bindAttrs.push(`${key}:${s.id}`);
+                                propsString += ` ${key}="${s.get()}"`;
+                            } else {
+                                propsString += ` ${key}="${val}"`;
+                            }
+                        }
+                    }
+
                     if (handlerIds.length > 0) propsString += ` data-handler="${handlerIds.join(' ')}"`;
                     if (bindAttrs.length > 0) propsString += ` data-bind-attr="${bindAttrs.join(' ')}"`;
-                    if (stateDeps.length > 0) propsString += ` data-state-deps="${stateDeps.join(' ')}"`; // Note: children deps not tracked here yet, only attrs.
-                    // ssr.ts tracks children deps by mapping children first.
-                    // In streaming, we can't look ahead at children to know if they depend on state to set attribute on parent.
-                    // This is a limitation of streaming without buffering children.
-                    // `data-state-deps` on parent is useful for re-rendering parent?
-                    // Usually we bind text nodes directly.
-                    // So missing `data-state-deps` for children text nodes is fine.
 
                     yield `<${tag}${propsString}>`;
-
                     if (node.children) {
                         for (const child of node.children.flat()) {
                             yield* renderNodeGen(child, parentId);
                         }
                     }
-
                     yield `</${tag}>`;
                     return;
                 }
@@ -191,14 +268,26 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
             }
 
             // Start Rendering
-            // We can push small chunks or buffer?
-            // Writer.write takes Uint8Array.
-
-            for (const chunk of renderNodeGen({ tag: RootComponent, props, children: [] }, null)) {
+            for await (const chunk of renderNodeGen({ tag: RootComponent, props, children: [] }, null)) {
                 await writer.write(encode(chunk));
             }
 
+            // Wait for Suspense Tasks
+            await Promise.all(pendingTasks);
+
             // Serialize State at the end
+            // ... (Styles, State, etc.) ...
+
+            let extraHtml = "";
+            if (ctx.styles && ctx.styles.size > 0) {
+                extraHtml += `<script>
+                    var style = document.createElement('style');
+                    style.innerHTML = \`${Array.from(ctx.styles).join(' ')}\`;
+                    document.head.appendChild(style);
+                </script>`;
+            }
+            // Note: Styles injected via script because head is already sent.
+
             const stateJson = JSON.stringify({
                 signals: Object.fromEntries(
                     Array.from(StateRegistry.entries()).map(([id, s]) => [id, { value: s.get(), cid: s.ownerCid }])
@@ -206,17 +295,11 @@ export function renderToStream(RootComponent: ComponentDef, props: any = {}): Re
                 contexts: Object.fromEntries(ctx.contexts),
                 tree: Object.fromEntries(ctx.tree)
             });
-
-            const handlersJson = JSON.stringify(
-                Object.fromEntries(Array.from(ctx.handlers.entries()).map(([id, def]) => [id, def.fnString]))
-            );
-
-            const templatesJson = JSON.stringify(
-                ctx.templates ? Object.fromEntries(ctx.templates) : {}
-            );
-
+            const handlersJson = JSON.stringify(Object.fromEntries(Array.from(ctx.handlers.entries()).map(([id, def]) => [id, def.fnString])));
+            const templatesJson = JSON.stringify(ctx.templates ? Object.fromEntries(ctx.templates) : {});
             const actionsJson = JSON.stringify(getAllActionNames());
 
+            await writer.write(encode(extraHtml));
             await writer.write(encode(`<script id="__STATE__" type="application/json">${stateJson}</script>`));
             await writer.write(encode(`<script id="__HANDLERS__" type="application/json">${handlersJson}</script>`));
             await writer.write(encode(`<script id="__TEMPLATES__" type="application/json">${templatesJson}</script>`));

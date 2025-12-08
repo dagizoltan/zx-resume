@@ -40,3 +40,7 @@ export const Show = component("Show", (props: { when: Signal<boolean> | boolean,
 export const ErrorBoundary = component("ErrorBoundary", (props: { fallback: any, children: any }) => {
     return props.children;
 });
+
+export const Suspense = component("Suspense", (props: { fallback: any, children: any }) => {
+    return props.children;
+});

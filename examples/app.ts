@@ -14,6 +14,8 @@ import { registerAction, handleActionRequest } from "../src/core/server.ts";
 import { createForm } from "../src/core/form.ts";
 import { Button, Card, Input, Modal } from "../src/ui/index.ts"; // UI Kit
 import { reloadScript } from "../src/core/dev.ts";
+import { Title } from "../src/core/head.ts";
+import { Suspense } from "../src/core/structure.ts";
 
 const app = new Hono();
 
@@ -101,14 +103,36 @@ const TodoList = component("TodoList", () => {
   `;
 });
 
+const SettingsContent = component("SettingsContent", (props: { profile: any, form: any }) => {
+    const data = props.profile.read(); // This will throw if loading
+
+    // We can't update form signals here during render easily without effect
+    // But since we have data, we can set it.
+    if (props.form.fields.email.get() === "") {
+        props.form.fields.email.set(data.email);
+    }
+
+    return html`
+        <${Card} title="Profile">
+            <p>Username: ${data.username}</p>
+            <p>
+                Email:
+                <${Input} value="${props.form.fields.email}" onInput=${props.form.onInput} />
+                <span style="color: red; margin-left: 10px;">${props.form.errors.email}</span>
+            </p>
+            <${Button} onClick=${props.form.save}>Save Changes<//>
+            <p>${props.form.saveStatus}</p>
+        <//>
+    `;
+});
+
 const Settings = component("Settings", () => {
     const profile = createResource("profile", async () => {
-        await new Promise(r => setTimeout(r, 100));
+        await new Promise(r => setTimeout(r, 2000)); // Longer delay to see Suspense
         return { username: "jules", email: "jules@example.com" };
     });
 
     const saveStatus = state("saveStatus", "");
-
     const form = createForm({
         initialValues: { email: "" },
         validate: (vals) => ({
@@ -116,26 +140,19 @@ const Settings = component("Settings", () => {
         })
     });
 
-    const data = profile.data.get();
-    if (data && form.fields.email.get() === "") {
-        form.fields.email.set(data.email);
-    }
-
+    // We extract handler logic to pass down
     const save = handler(async (e: any, ctx: any) => {
         const email = ctx.state['form.email'].get();
         if (!email.includes("@")) {
-            ctx.state['form.error.email'].set("Invalid email (Client)");
+            ctx.state['form.error.email'].set("Invalid email");
             return;
         }
         ctx.state['form.error.email'].set(null);
-
         ctx.state.saveStatus.set("Saving...");
         try {
-            const result = await ctx.actions.saveSettings({ email });
-            ctx.state.saveStatus.set("Saved at " + new Date(result.timestamp).toLocaleTimeString());
-        } catch (err) {
-            ctx.state.saveStatus.set("Error saving");
-        }
+            await ctx.actions.saveSettings({ email });
+            ctx.state.saveStatus.set("Saved!");
+        } catch (err) { ctx.state.saveStatus.set("Error"); }
     });
 
     const onInput = handler((e: any, ctx: any) => {
@@ -143,30 +160,19 @@ const Settings = component("Settings", () => {
         ctx.state['form.error.email'].set(null);
     });
 
+    const formProps = { fields: form.fields, errors: form.errors, save, onInput, saveStatus };
+
     return html`
         <div>
+            <${Title} text="Settings" />
             <h2>Settings</h2>
-            <${Show} when=${profile.loading}>
-                ${() => html`<p>Loading profile...</p>`}
-            <//>
-
-            <${Show} when=${computed("hasData", () => !!profile.data.get())}>
-                ${() => html`
-                    <${Card} title="Profile">
-                        <p>Username: ${profile.data.get()?.username}</p>
-                        <p>
-                            Email:
-                            <${Input} value="${form.fields.email}" onInput=${onInput} />
-                            <span style="color: red; margin-left: 10px;">${form.errors.email}</span>
-                        </p>
-                        <${Button} onClick=${save}>Save Changes<//>
-                        <p>${saveStatus}</p>
-                    <//>
-                `}
+            <${Suspense} fallback=${html`<p>Loading Profile (Suspense)...</p>`}>
+                <${SettingsContent} profile=${profile} form=${formProps} />
             <//>
         </div>
     `;
 });
+
 
 const ComponentsDemo = component("ComponentsDemo", () => {
     const showModal = state("showModal", false);
@@ -325,8 +331,11 @@ app.get("/about", (c) => {
 app.get("/settings", (c) => {
     resetRegistry();
     resetComponentSystem();
-    const htmlOutput = renderToString(component("Root", () => html`<${Layout}><${Settings} /><//>`));
-    return c.html(htmlOutput);
+    const stream = renderToStream(component("Root", () => html`<${Layout}><${Settings} /><//>`));
+    return c.body(stream, 200, {
+        "Content-Type": "text/html; charset=UTF-8",
+        "Transfer-Encoding": "chunked"
+    });
 });
 
 app.get("/components", (c) => {

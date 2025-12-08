@@ -180,31 +180,45 @@ export function computed<T>(id: string, fn: () => T): Computed<T> {
    return c;
 }
 
-export function createResource<T>(id: string, fetcher: () => Promise<T>): { data: Signal<T | undefined>, loading: Signal<boolean>, error: Signal<any> } {
+export function createResource<T>(id: string, fetcher: () => Promise<T>) {
     const data = signal<T | undefined>(`${id}.data`, undefined);
     const loading = signal<boolean>(`${id}.loading`, true);
     const error = signal<any>(`${id}.error`, null);
 
-    // We initiate fetch immediately?
-    // In SSR, we might want to await it?
-    // For now, let's assume client-side fetch or simple SSR support (fire and forget).
-    // Better: if we are in SSR, we might want to pause rendering?
-    // "Suspense" is hard.
-    // Let's implement fire-and-forget for now, assuming client fetch.
+    let promise: Promise<T> | null = null;
 
-    fetcher()
-        .then(val => {
-            batch(() => {
-                data.set(val);
-                loading.set(false);
+    const load = () => {
+        if (!promise) {
+            loading.set(true);
+            promise = fetcher().then(val => {
+                batch(() => {
+                    data.set(val);
+                    loading.set(false);
+                });
+                return val;
+            }).catch(err => {
+                batch(() => {
+                    error.set(err);
+                    loading.set(false);
+                });
+                throw err;
             });
-        })
-        .catch(err => {
-            batch(() => {
-                error.set(err);
-                loading.set(false);
-            });
-        });
+        }
+        return promise;
+    };
 
-    return { data, loading, error };
+    // Auto-load on creation? Or lazy?
+    // Usually auto-load.
+    load();
+
+    return {
+        data,
+        loading,
+        error,
+        read: () => {
+            if (loading.get()) throw promise;
+            if (error.get()) throw error.get();
+            return data.get();
+        }
+    };
 }

@@ -32,6 +32,7 @@ export function renderToString(RootComponent: ComponentDef, props: any = {}): st
     styles: new Set(),
     tree: new Map(),
     errorBoundaries: [],
+    suspenseBoundaries: [],
     counters: {
         component: 0,
         handler: 0,

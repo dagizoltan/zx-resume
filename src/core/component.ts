@@ -32,6 +32,7 @@ export type RenderContext = {
   styles?: Set<string>; // CSS rules collected during render
   tree: Map<string, { parent: string | null; children: string[] }>;
   errorBoundaries?: { fallback: any }[];
+  suspenseBoundaries?: { id: string; pending: Promise<any>[] }[];
   // Counters for this render pass
   counters: {
       component: number;
