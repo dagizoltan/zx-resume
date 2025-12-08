@@ -404,15 +404,19 @@ app.get("/_dev/reload", (c) => {
 
 app.get("/_dev/ping", (c) => c.text("pong"));
 
-setInterval(() => {
-    const msg = JSON.stringify({
-        id: "ticker",
-        value: Math.floor(Math.random() * 100)
-    });
-    for (const s of sockets) {
-        try { s.send(msg); } catch(e) {}
-    }
-}, 1000);
+if (import.meta.main) {
+    setInterval(() => {
+        const msg = JSON.stringify({
+            id: "ticker",
+            value: Math.floor(Math.random() * 100)
+        });
+        for (const s of sockets) {
+            try { s.send(msg); } catch(e) {}
+        }
+    }, 1000);
 
-console.log("Server running on http://localhost:8000");
-Deno.serve({ port: 8000, hostname: "0.0.0.0" }, app.fetch);
+    console.log("Server running on http://localhost:8000");
+    Deno.serve({ port: 8000, hostname: "0.0.0.0" }, app.fetch);
+}
+
+export { app, Layout, Home, About, Settings, ComponentsDemo, Live };
